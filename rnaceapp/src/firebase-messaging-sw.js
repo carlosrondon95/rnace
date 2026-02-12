@@ -62,28 +62,14 @@ const NOTIFICATION_CONFIG = {
 messaging.onBackgroundMessage((payload) => {
   console.log('[SW] Notificación recibida:', payload);
 
-  const tipo = payload.data?.tipo || 'default';
-  const config = NOTIFICATION_CONFIG[tipo] || NOTIFICATION_CONFIG.default;
-
-  const title = payload.notification?.title || payload.data?.titulo || 'RNACE';
-  
-  const options = {
+  const notificationTitle = payload.notification?.title || payload.data?.titulo || 'RNACE';
+  const notificationOptions = {
     body: payload.notification?.body || payload.data?.mensaje || '',
-    icon: config.icon,
-    badge: config.badge,
-    vibrate: config.vibrate,
-    tag: payload.data?.tag || `${tipo}-${Date.now()}`,
-    renotify: true,
-    requireInteraction: config.requireInteraction || false,
-    actions: config.actions || [],
-    data: {
-      tipo: tipo,
-      url: payload.data?.url || '/',
-      ...payload.data
-    }
+    icon: '/assets/icon/logofull.JPG', // Asegurar que esta ruta existe
+    data: payload.data
   };
 
-  return self.registration.showNotification(title, options);
+  return self.registration.showNotification(notificationTitle, notificationOptions);
 });
 
 // Click en notificación
