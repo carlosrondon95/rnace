@@ -1970,6 +1970,28 @@ export class CalendarioComponent implements OnInit {
       const ultimoDiaMes = new Date(anio, mes, 0).getDate();
       const ultimoDia = `${anio}-${mes.toString().padStart(2, '0')}-${ultimoDiaMes.toString().padStart(2, '0')}`;
 
+      const festivosArray = [...this.festivosSeleccionados()];
+      const numFestivos = festivosArray.length;
+      const tipoDescripcion = this.tipoCierreSeleccionado() === 'vacaciones' ? 'Vacaciones' : 'Día festivo';
+      const festivosInsert = festivosArray.map((fecha) => {
+        let desc = this.festivosInicialesMap().get(fecha);
+        if (!desc) desc = tipoDescripcion;
+        return { fecha, descripcion: desc };
+      });
+
+      // Los festivos nuevos de días que aún no tienen reservas se guardan DESPUÉS de
+      // generar sesiones y reservas fijas. Si se guardan antes, generar_sesiones_mes no
+      // crea clases ese día y no queda nada que cancelar con recuperación (pasó al abrir
+      // noviembre de 2026 con el 2/11 ya marcado).
+      const festivosAplazados = generarRecuperaciones
+        ? await this.obtenerFestivosAplazados(client, festivosArray, primerDia, ultimoDia)
+        : new Set<string>();
+
+      if (!festivosAplazados) {
+        this.error.set('No se pudo comprobar qué días cerrados son nuevos. No se ha guardado nada, inténtalo de nuevo.');
+        return;
+      }
+
       const { error: deleteError } = await client
         .from('festivos')
         .delete()
@@ -1982,18 +2004,10 @@ export class CalendarioComponent implements OnInit {
         return;
       }
 
-      const festivosArray = [...this.festivosSeleccionados()];
-      const numFestivos = festivosArray.length;
+      const festivosAhora = festivosInsert.filter((f) => !festivosAplazados.has(f.fecha));
 
-      if (numFestivos > 0) {
-        const tipoDescripcion = this.tipoCierreSeleccionado() === 'vacaciones' ? 'Vacaciones' : 'Día festivo';
-        const festivosInsert = festivosArray.map((fecha) => {
-          let desc = this.festivosInicialesMap().get(fecha);
-          if (!desc) desc = tipoDescripcion;
-          return { fecha, descripcion: desc };
-        });
-
-        const { error: insertError } = await client.from('festivos').insert(festivosInsert);
+      if (festivosAhora.length > 0) {
+        const { error: insertError } = await client.from('festivos').insert(festivosAhora);
 
         if (insertError) {
           console.error('Error insertando festivos:', insertError);
@@ -2065,16 +2079,37 @@ export class CalendarioComponent implements OnInit {
         return;
       }
 
+      const festivosDespues = festivosInsert.filter((f) => festivosAplazados.has(f.fecha));
+
+      if (festivosDespues.length > 0) {
+        const { error: insertAplazadosError } = await client.from('festivos').insert(festivosDespues);
+
+        if (insertAplazadosError) {
+          // Sin el festivo guardado no se cancela nada: esas clases seguirían siendo
+          // normales. Se deja el mes como estaba para que el admin vuelva a guardar.
+          console.error('Error insertando festivos aplazados:', insertAplazadosError);
+          await this.restaurarAperturaMes(client, anio, mes, mesAbiertoAntes);
+          this.error.set(`Error al guardar festivos: ${insertAplazadosError.message}. Vuelve a guardar el mes.`);
+          return;
+        }
+      }
+
       let recuperacionesGeneradas = 0;
       let recuperacionesOmitidasPorPasadas = 0;
 
       // 2. AHORA cancelar las reservas que caigan en los festivos marcados (utilizando el RPC seguro)
       if (numFestivos > 0) {
-        const { data: reservasAfectadas } = await client
+        const { data: reservasAfectadas, error: reservasAfectadasError } = await client
           .from('reservas')
           .select('id, usuario_id, sesiones!inner(fecha, hora, modalidad)')
           .in('sesiones.fecha', festivosArray)
           .eq('estado', 'activa');
+
+        if (reservasAfectadasError) {
+          console.error('Error buscando reservas en días cerrados:', reservasAfectadasError);
+          this.error.set(`Los días se han cerrado, pero no se pudieron cancelar sus clases: ${reservasAfectadasError.message}. Vuelve a guardar el mes.`);
+          return;
+        }
 
         if (reservasAfectadas && reservasAfectadas.length > 0) {
           const promises = reservasAfectadas.map(async (reserva) => {
@@ -2191,6 +2226,56 @@ export class CalendarioComponent implements OnInit {
     if (error) {
       console.warn('No se pudo restaurar el estado de apertura del mes:', error);
     }
+  }
+
+  /**
+   * Días cerrados como festivo en este guardado que hay que insertar después de
+   * generar sesiones y reservas: no estaban ya en festivos, son posteriores a hoy y
+   * todavía no tienen ninguna reserva (p. ej. al abrir el mes por primera vez).
+   * Los que ya tienen reservas siguen el orden de siempre, que ya las cancela con
+   * recuperación, y así tampoco se reactivan reservas canceladas antes.
+   * Devuelve null si no se ha podido comprobar.
+   */
+  private async obtenerFestivosAplazados(
+    client: ReturnType<typeof supabase>,
+    festivos: string[],
+    primerDia: string,
+    ultimoDia: string,
+  ): Promise<Set<string> | null> {
+    const hoy = this.formatearFechaISO(new Date());
+    const futuros = festivos.filter((fecha) => fecha > hoy);
+    if (futuros.length === 0) return new Set();
+
+    const { data: guardados, error: guardadosError } = await client
+      .from('festivos')
+      .select('fecha')
+      .gte('fecha', primerDia)
+      .lte('fecha', ultimoDia);
+
+    if (guardadosError) {
+      console.error('Error leyendo festivos guardados:', guardadosError);
+      return null;
+    }
+
+    const yaCerrados = new Set((guardados || []).map((f) => f.fecha));
+    const nuevos = futuros.filter((fecha) => !yaCerrados.has(fecha));
+    if (nuevos.length === 0) return new Set();
+
+    // Sesiones de esos días con alguna reserva (en cualquier estado). Se consulta por
+    // sesiones y no por reservas para no depender del límite de filas de PostgREST.
+    const { data: sesionesConReservas, error: reservasError } = await client
+      .from('sesiones')
+      .select('fecha, reservas!inner(id)')
+      .in('fecha', nuevos)
+      .limit(1, { referencedTable: 'reservas' });
+
+    if (reservasError) {
+      console.error('Error comprobando reservas de los festivos nuevos:', reservasError);
+      return null;
+    }
+
+    const conReservas = new Set((sesionesConReservas || []).map((s) => s.fecha));
+    return new Set(nuevos.filter((fecha) => !conReservas.has(fecha)));
   }
 
   async cerrarMes() {
